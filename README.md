@@ -3,7 +3,8 @@
 > Codebase refactoring as MCP tools. Move modules, rename symbols, validate imports — across languages, preview-first.
 
 ```bash
-claude --plugin-dir ~/dev/refactory
+git clone https://github.com/sour4bh/refactory
+claude --plugin-dir ./refactory
 ```
 
 Instead of manually hunting down every import after moving a file, Claude calls `move_module` and gets it done in one tool call.
@@ -74,7 +75,8 @@ Language is detected from file extension. Both backends validate that resolved p
 ## Installation
 
 ```bash
-claude --plugin-dir ~/dev/refactory
+git clone https://github.com/sour4bh/refactory
+claude --plugin-dir ./refactory
 ```
 
 Dependencies (rope, ts-morph) are auto-installed on first session start via the `SessionStart` hook.
