@@ -157,7 +157,7 @@ def test_renamed_loader_requires_its_current_path_to_match(loaders):
 @pytest.mark.asyncio
 async def test_mcp_accepts_computed_files_for_each_workspace_tool(loaders):
     async with open_mcp_session() as session:
-        schemas = {tool.name: tool.inputSchema for tool in (await session.list_tools()).tools}
+        schemas = {tool.name: tool.input_schema for tool in (await session.list_tools()).tools}
         for name in ("move_module", "delete_module", "rename_symbol", "move_symbol", "replace_module",
                      "rewrite_props", "batch", "validate_imports"):
             assert "external_computed_files" in schemas[name]["properties"]

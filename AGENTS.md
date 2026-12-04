@@ -6,23 +6,23 @@ This file provides guidance to coding agents (Claude Code, Codex) when working w
 
 **Refactory** is an MCP (Model Context Protocol) plugin that provides token-efficient codebase refactoring tools. Instead of manually editing imports across dozens of files, the agent calls specialized tools that handle refactoring operations atomically.
 
-The plugin supports both Python (via Rope library) and TypeScript (via ts-morph).
+The plugin supports both Python (via Rope, LibCST, ruff, and ty) and TypeScript (via ts-morph).
 
 ## Development Commands
 
 ### Setup & Installation
 
-The plugin auto-installs dependencies on first use via the SessionStart hook:
-- Python: `rope`, `mcp`
-- TypeScript: `ts-morph` and `diff` (requires Node.js and pnpm/npm)
+The plugin auto-installs dependencies on first use via the SessionStart hook into an isolated `.venv` and `server/tsmorph/node_modules`:
+- Python: `rope`, `mcp`, `libcst`, `ruff`, `ty`
+- TypeScript: `ts-morph`, `diff`, and `yaml` (requires Node.js and pnpm/npm)
 
 Manual installation (if needed):
 ```bash
 # Python dependencies
-pip install rope mcp
+pip install -r server/requirements.txt
 
 # TypeScript dependencies
-cd server/tsmorph && pnpm install
+cd server/tsmorph && pnpm install --frozen-lockfile
 ```
 
 ### Running tests
@@ -41,16 +41,15 @@ The suite uses isolated fixture projects. `scripts/test.sh` also exercises the i
 ### Core Components
 
 **MCP Server** (`server/main.py`)
-- Entry point that implements the MCP protocol
-- Routes tool calls to appropriate language backends
-- Handles language detection and validation
-- Returns structured JSON responses
+- Entry point built on `mcp` 2.x `MCPServer` with strict Pydantic v2 input models in `server/schemas.py`
+- Routes tool calls to cached language backends off the event loop with serialized writes
+- Handles language detection, strict validation, and structured JSON responses
 
 **Language backends**
 
-- `server/backends/python.py` uses Rope for Python operations.
+- `server/backends/python.py` uses ephemeral Rope projects (`ropefolder=None`) for Python moves/renames/extractions/inlining, `server/backends/python_cst.py` (LibCST) for exact Unicode offsets and scope-aware inline parenthesization, and `server/backends/python_tools.py` for `ruff` (`organize_imports`) and `ty` (`validate_imports`).
 - `server/backends/typescript.py` sends JSON over stdin to the Node CLI. `REFACTORY_TIMEOUT_SECONDS` configures the default 120-second deadline.
-- `server/workspace_tools.py` defines MCP schemas for shared mutations and the TypeScript workspace tools.
+- `server/schemas.py` defines strict Pydantic v2 MCP schemas for shared mutations, Python-only tools, and TypeScript workspace operations.
 - `server/tsmorph/refactor.js` normalizes CLI inputs, executes operations in order, and commits the final plan.
 - The workspace resolver reads member manifests and per-member tsconfig options. A session tracks the in-memory files, asset bytes, module reference index and manifest edits. Mutations share this session, including in a batch.
 
@@ -84,7 +83,7 @@ Treat build outputs as read-only resolver inputs. Missing generated entries can 
 
 Use hermetic pytest fixtures. Give dependency-probe tests a temporary engine directory and a stub installer. Cover both preview and apply, refusal with byte-for-byte preservation, skipped paths, and member-root entry points. Exercise large plans under the `performance` pytest marker.
 
-Python-specific behavior remains in the Rope backend, including circular-import checks, `__init__.py` creation, project path validation and change rollback.
+Python-specific behavior remains in the Rope/LibCST backend, including basename-collision and lazy-import hazard pre-flights, intermediate-collision guards, `__init__.py` creation, project path validation, and byte-level change rollback.
 
 ## References
 

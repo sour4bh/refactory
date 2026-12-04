@@ -1,9 +1,9 @@
 {
   "mcpServers": {
     "refactory": {
-      "command": "python",
-      "args": ["main.py"],
-      "cwd": "./server"
+      "command": "bash",
+      "args": ["./scripts/run-server.sh"],
+      "cwd": "."
     }
   }
 }
