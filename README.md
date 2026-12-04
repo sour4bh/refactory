@@ -28,7 +28,7 @@ Python-only tools:
 
 | Tool | Description |
 |------|-------------|
-| `organize_imports` | Organize imports in a Python module using Rope |
+| `organize_imports` | Organize imports in a Python module using ruff |
 | `extract_variable` | Extract a selected Python expression into a variable |
 | `extract_function` | Extract selected Python statements into a function |
 | `inline_symbol` | Inline a selected Python local variable, parameter, or function |
@@ -56,11 +56,11 @@ For a TypeScript migration, pass related edits to one ordered `batch` call.
 
 ## Languages
 
-**Python** — via [Rope](https://rope.readthedocs.io/)
-- AST-based symbol location (handles decorators, nested classes)
-- Automatic `__init__.py` creation in target directories
-- Circular import detection before `move_symbol`
-- Rope's refactoring engines rewrite relative and absolute imports
+**Python** — via [Rope](https://rope.readthedocs.io/), [LibCST](https://libcst.readthedocs.io/), [ruff](https://docs.astral.sh/ruff/), and [ty](https://docs.astral.sh/ty/)
+- CST-based symbol location and scope resolution (handles Unicode offsets, decorators, nested classes, and safe inline parenthesization)
+- Automatic `__init__.py` creation in target directories (without writing `.ropeproject/` to your repo)
+- Rope hazard pre-flights (basename collisions and lazy in-function imports) plus intermediate-collision guards
+- `ruff`-powered `organize_imports` and `ty`-powered `validate_imports` (honors `.gitignore`, `.venv`, `src/` layouts, and `.pyi` stubs)
 
 **TypeScript** — via [ts-morph](https://ts-morph.com/)
 - Respects `tsconfig.json` path aliases
@@ -79,13 +79,13 @@ git clone https://github.com/sour4bh/refactory
 claude --plugin-dir ./refactory
 ```
 
-Dependencies (rope, ts-morph) are auto-installed on first session start via the `SessionStart` hook.
+Dependencies (`rope`, `mcp`, `libcst`, `ruff`, `ty`, `ts-morph`, `diff`, `yaml`) are auto-installed into an isolated `.venv` and `server/tsmorph/node_modules` on first session start via the `SessionStart` hook.
 
 Manual install if needed:
 
 ```bash
-pip install rope mcp
-cd server/tsmorph && pnpm install
+pip install -r server/requirements.txt
+cd server/tsmorph && pnpm install --frozen-lockfile
 ```
 
 ---
@@ -201,9 +201,12 @@ For complex multi-step reorganizations, use the `/refactor` command to invoke th
 
 ```
 server/
-├── main.py               MCP server, tool routing, language detection
+├── main.py               MCPServer (mcp 2.x), tool routing, language detection
+├── schemas.py            Strict Pydantic v2 tool input schemas
 ├── backends/
 │   ├── python.py         Rope-based Python refactoring
+│   ├── python_cst.py     LibCST symbol offsets, scope lookup, inline wrapping
+│   ├── python_tools.py   ruff (organize_imports) and ty (validate_imports) adapters
 │   └── typescript.py     ts-morph subprocess wrapper
 └── tsmorph/
     ├── refactor.js       CLI and ordered operation dispatch
@@ -211,6 +214,9 @@ server/
 
 hooks/
 └── hooks.json            SessionStart: auto-install dependencies
+
+scripts/
+└── run-server.sh         Isolated virtualenv MCP server launcher
 
 commands/
 └── refactor.md           /refactor — invokes refactor-planner agent
@@ -234,7 +240,7 @@ PYTHONPATH="$PWD/server" pytest -qs -m performance
 
 ## Notes
 
-- TypeScript `validate_imports` and `fail_on_new_errors` check configured source files and their compiler dependencies. They build one program for each member, release it before the next member, and share only parsed files between adjacent members, so the peak memory follows the largest member and not the number of members. `replace_module` checks its importers in the same way. They report selected import diagnostics and missing local files or workspace exports. Mutation tools also inventory unbuilt files for references. The Python scan honors `.gitignore` inside git repos (via `git ls-files`) and skips standard build/venv/cache/worktree paths elsewhere.
+- TypeScript `validate_imports` and `fail_on_new_errors` check configured source files and their compiler dependencies. They build one program for each member, release it before the next member, and share only parsed files between adjacent members, so the peak memory follows the largest member and not the number of members. `replace_module` checks its importers in the same way. They report selected import diagnostics and missing local files or workspace exports. Mutation tools also inventory unbuilt files for references. The Python scan delegates to `ty check`, honoring `.gitignore`, target `.venv` environments, `src/` layouts, and standard build/venv/cache/worktree exclusions without executing user code.
 - `move_symbol` now fails closed on ambiguous or destructive cases such as same-file moves, target binding collisions, multi-declarator variables, and source-local dependencies that are not safely importable after the move.
 - Python `move_module` and `move_symbol` fail closed on two known Rope hazards rather than silently corrupt consumer files:
   - **Basename collision** — if the source file exports a top-level binding with the same name as the module (e.g. `project_service = ProjectService()` inside `project_service.py`), Rope confuses variable attribute access with module attribute access and rewrites `project_service.method()` call sites incorrectly. Rename the binding first, then retry.

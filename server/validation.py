@@ -83,6 +83,10 @@ def validate_position_selector(line: int | None, column: int | None) -> tuple[in
         return None, None
     if line is None:
         raise ValueError("column requires line")
+    if isinstance(line, bool) or not isinstance(line, int):
+        raise ValueError("line must be an integer")
+    if column is not None and (isinstance(column, bool) or not isinstance(column, int)):
+        raise ValueError("column must be an integer")
     if line < 1:
         raise ValueError("line must be 1-based")
     if column is not None and column < 1:
