@@ -1,7 +1,5 @@
-"""Python refactoring backend using Rope."""
+"""Python refactoring backend using Rope, LibCST, ruff, and ty."""
 import ast
-import importlib.machinery
-import importlib.util
 import logging
 import shutil
 import subprocess
@@ -11,32 +9,24 @@ from typing import Any
 
 from rope.base.change import CreateFile, CreateFolder, RemoveResource
 from rope.refactor.extract import ExtractMethod, ExtractVariable
-from rope.refactor.importutils import ImportOrganizer
 from rope.refactor.inline import create_inline
 from rope.refactor.move import MoveGlobal, MoveModule
 from rope.refactor.rename import Rename
 
+from backends.python_cst import (
+    find_move_symbol_offset,
+    position_to_offset,
+    resolve_named_candidate,
+    wrap_inline_rhs_if_unsafe,
+)
+from backends.python_tools import (
+    SKIP_DIR_NAMES as SCAN_SKIP_DIR_NAMES,
+    organize_imports_with_ruff,
+    validate_imports_with_ty,
+)
 from validation import validate_identifier, validate_position_selector
 
 logger = logging.getLogger("refactory.python")
-
-SCAN_SKIP_DIR_NAMES = frozenset({
-    ".git",
-    "__pycache__",
-    ".venv",
-    "venv",
-    "env",
-    ".env",
-    "build",
-    "dist",
-    ".tox",
-    ".mypy_cache",
-    ".pytest_cache",
-    ".ropeproject",
-    "node_modules",
-    "site-packages",
-    ".eggs",
-})
 
 
 class _AppliedChanges:
@@ -74,6 +64,11 @@ class PythonBackend:
             raise ValueError(f"source path is not a file: {path}")
         return resolved
 
+    def _validate_python_file_extension(self, file_path: str) -> None:
+        """Ensure an operation targets a Python source file."""
+        if Path(file_path).suffix.lower() != ".py":
+            raise ValueError(f"Unsupported file type for Python operation: {file_path}")
+
     def _validate_module_path(self, file_path: str) -> None:
         """Validate Python package and module segments in a file path."""
         target = Path(file_path)
@@ -88,13 +83,13 @@ class PythonBackend:
                 raise ValueError(f"target path contains invalid Python module name: '{segment}'")
 
     def _get_project(self, project_root: str):
-        """Open and validate a Rope project."""
+        """Open and validate an ephemeral Rope project without writing .ropeproject."""
         from rope.base.project import Project
 
         root = Path(project_root).resolve()
         if not root.exists():
             raise ValueError(f"Project root does not exist: {project_root}")
-        project = Project(str(root))
+        project = Project(str(root), ropefolder=None)
         project.validate(project.root)
         return project
 
@@ -133,27 +128,9 @@ class PythonBackend:
     def _relative_path(self, path: Path, root: Path) -> str:
         return path.resolve().relative_to(root).as_posix()
 
-    def _get_name_offset(self, source: str, lineno: int, col_offset: int, name: str) -> int:
-        """Convert line/column into a character offset."""
-        lines = source.splitlines(keepends=True)
-        offset = sum(len(lines[index]) for index in range(lineno - 1))
-        line = lines[lineno - 1] if lineno <= len(lines) else ""
-        name_start = line.find(name, col_offset)
-        if name_start == -1:
-            name_start = col_offset
-        return offset + name_start
-
     def _position_to_offset(self, source: str, line: int, column: int) -> int:
-        """Convert a 1-based line/column position to a character offset."""
-        lines = source.splitlines(keepends=True)
-        if line < 1 or line > len(lines):
-            raise ValueError("line is out of range")
-        line_text = lines[line - 1]
-        visible = line_text.rstrip("\r\n")
-        max_column = len(visible) + 1
-        if column < 1 or column > max_column:
-            raise ValueError("column is out of range")
-        return sum(len(lines[index]) for index in range(line - 1)) + column - 1
+        """Convert a 1-based Unicode line/column position to a character offset."""
+        return position_to_offset(source, line, column)
 
     def _range_to_offsets(
         self,
@@ -170,86 +147,6 @@ class PythonBackend:
             raise ValueError("selection end must be after selection start")
         return start, end
 
-    def _candidate_matches_selector(
-        self,
-        candidate: dict[str, Any],
-        line: int | None,
-        column: int | None,
-    ) -> bool:
-        """Check whether a candidate matches the optional selector."""
-        if line is None:
-            return True
-        if candidate["line"] != line:
-            return False
-        if column is None:
-            return True
-        return candidate["column"] == column
-
-    def _iter_named_candidates(self, tree: ast.AST, source: str, name: str) -> list[dict[str, Any]]:
-        """Collect declaration candidates for a symbol name.
-
-        Walks the entire tree so methods, nested functions, local variables,
-        and parameters all become candidates. When multiple candidates share
-        a name, ``_resolve_named_candidate`` raises unless the caller passes
-        line/column to disambiguate — safer than silently renaming the
-        wrong symbol.
-        """
-        candidates: list[dict[str, Any]] = []
-
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
-                candidates.append({
-                    "kind": "function",
-                    "line": node.lineno,
-                    "column": node.col_offset + 1,
-                    "offset": self._get_name_offset(source, node.lineno, node.col_offset, name),
-                    "parameter": False,
-                })
-                continue
-
-            if isinstance(node, ast.ClassDef) and node.name == name:
-                candidates.append({
-                    "kind": "class",
-                    "line": node.lineno,
-                    "column": node.col_offset + 1,
-                    "offset": self._get_name_offset(source, node.lineno, node.col_offset, name),
-                    "parameter": False,
-                })
-                continue
-
-            if isinstance(node, ast.Assign):
-                for target in node.targets:
-                    if isinstance(target, ast.Name) and target.id == name:
-                        candidates.append({
-                            "kind": "variable",
-                            "line": target.lineno,
-                            "column": target.col_offset + 1,
-                            "offset": self._get_name_offset(source, target.lineno, target.col_offset, name),
-                            "parameter": False,
-                        })
-                continue
-
-            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name:
-                candidates.append({
-                    "kind": "variable",
-                    "line": node.target.lineno,
-                    "column": node.target.col_offset + 1,
-                    "offset": self._get_name_offset(source, node.target.lineno, node.target.col_offset, name),
-                    "parameter": False,
-                })
-                continue
-
-            if isinstance(node, ast.arg) and node.arg == name:
-                candidates.append({
-                    "kind": "parameter",
-                    "line": node.lineno,
-                    "column": node.col_offset + 1,
-                    "offset": self._get_name_offset(source, node.lineno, node.col_offset, name),
-                    "parameter": True,
-                })
-
-        return candidates
-
     def _resolve_named_candidate(
         self,
         source: str,
@@ -258,73 +155,12 @@ class PythonBackend:
         line: int | None = None,
         column: int | None = None,
     ) -> dict[str, Any]:
-        """Resolve a declaration candidate, honoring selectors when present."""
-        tree = ast.parse(source)
-        candidates = self._iter_named_candidates(tree, source, name)
-        matching = [
-            candidate
-            for candidate in candidates
-            if self._candidate_matches_selector(candidate, line, column)
-        ]
-
-        if not matching:
-            raise ValueError(f"Symbol '{name}' not found in file")
-
-        if line is not None:
-            if len(matching) == 1:
-                return matching[0]
-            raise ValueError(f"Symbol '{name}' is ambiguous at line {line}; pass column")
-
-        if len(matching) == 1:
-            return matching[0]
-
-        raise ValueError(f"Symbol '{name}' is ambiguous in file; pass line and column")
-
-    def _contains_name(self, target: ast.AST, name: str) -> bool:
-        """Check whether a target subtree contains a name."""
-        return any(isinstance(node, ast.Name) and node.id == name for node in ast.walk(target))
+        """Resolve a declaration candidate via LibCST, honoring selectors when present."""
+        return resolve_named_candidate(source, name, line=line, column=column)
 
     def _find_move_symbol_offset(self, source: str, name: str) -> int:
-        """Resolve a moveable top-level declaration offset."""
-        tree = ast.parse(source)
-        for node in tree.body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
-                return self._get_name_offset(source, node.lineno, node.col_offset, name)
-
-            if isinstance(node, ast.ClassDef) and node.name == name:
-                return self._get_name_offset(source, node.lineno, node.col_offset, name)
-
-            if isinstance(node, ast.Assign):
-                if len(node.targets) != 1:
-                    if any(self._contains_name(target, name) for target in node.targets):
-                        raise ValueError(
-                            f"cannot move '{name}' from a multi-target or destructuring assignment; split it first"
-                        )
-                    continue
-
-                target = node.targets[0]
-                if not isinstance(target, ast.Name):
-                    if self._contains_name(target, name):
-                        raise ValueError(
-                            f"cannot move '{name}' from a multi-target or destructuring assignment; split it first"
-                        )
-                    continue
-
-                if target.id == name:
-                    return self._get_name_offset(source, target.lineno, target.col_offset, name)
-
-            if isinstance(node, ast.AnnAssign):
-                target = node.target
-                if not isinstance(target, ast.Name):
-                    if self._contains_name(target, name):
-                        raise ValueError(
-                            f"cannot move '{name}' from a multi-target or destructuring assignment; split it first"
-                        )
-                    continue
-                if target.id == name:
-                    return self._get_name_offset(source, target.lineno, target.col_offset, name)
-
-        raise ValueError(f"Symbol '{name}' not found in file")
+        """Resolve a moveable top-level declaration offset via LibCST."""
+        return find_move_symbol_offset(source, name)
 
     def _resource_for_existing_path(self, project, path: Path):
         return project.get_resource(self._relative_path(path, Path(project.address).resolve()))
@@ -547,10 +383,23 @@ class PythonBackend:
         source_path = self._validate_source_path(source, str(root))
         target_path = self._validate_path(target, str(root))
         self._validate_module_path(target)
+        if source_path.name == "__init__.py" or target_path.name == "__init__.py":
+            raise ValueError(
+                "move_module cannot move package __init__.py files directly; move individual modules instead"
+            )
         if source_path == target_path:
             raise ValueError("source and target are identical")
         if target_path.exists() and target_path != source_path and not overwrite:
             raise ValueError(f"target already exists: {target}")
+        if source_path.parent != target_path.parent and source_path.stem != target_path.stem:
+            intermediate_path = target_path.parent / source_path.name
+            if intermediate_path.exists():
+                rel_intermediate = self._relative_path(intermediate_path, root)
+                raise ValueError(
+                    f"Cannot move '{source}' to '{target}': intermediate path '{rel_intermediate}' "
+                    f"already exists and would collide during Rope's two-step move. "
+                    f"Rename '{source}' to '{target_path.name}' in place first, then move it."
+                )
 
         preview_parts: list[str] = []
         created_init_paths: list[str] = []
@@ -574,6 +423,15 @@ class PythonBackend:
             ))
 
         source_resource = self._resource_for_existing_path(project, source_path)
+
+        # Same-folder rename: invoke Rope Rename directly so both preview and apply
+        # report exact consumer diffs and affected files.
+        if source_path.parent == target_path.parent and source_path.stem != target_path.stem:
+            renamer = Rename(project, source_resource, None)
+            rename_changes = renamer.get_changes(target_path.stem)
+            preview_parts.append(rename_changes.get_description())
+            return None, rename_changes, created_init_paths, preview_parts
+
         mover = MoveModule(project, source_resource)
         move_changes = mover.get_changes(target_folder_resource)
         preview_parts.append(move_changes.get_description())
@@ -694,31 +552,6 @@ class PythonBackend:
             return False
 
         return check(tree.body)
-
-    def _module_spec(self, module_name: str):
-        """Resolve an external module spec without executing package code.
-
-        importlib.util.find_spec on a dotted name imports the parent package,
-        so a read-only validation could run installed __init__ code. Resolve
-        the top level (no parent to import), then walk submodule search
-        locations statically with PathFinder.
-        """
-        parts = module_name.split(".")
-        try:
-            spec = importlib.util.find_spec(parts[0])
-        except (ImportError, ModuleNotFoundError, ValueError):
-            return None
-        for part in parts[1:]:
-            if spec is None or not spec.submodule_search_locations:
-                return None
-            spec = importlib.machinery.PathFinder.find_spec(
-                part, list(spec.submodule_search_locations)
-            )
-        return spec
-
-    def _module_exists_externally(self, module_name: str) -> bool:
-        """Check whether a module resolves outside the project."""
-        return self._module_spec(module_name) is not None
 
     def _should_skip_scan_path(self, py_file: Path, root: Path) -> bool:
         """True if py_file should be excluded from project-wide scans."""
@@ -910,7 +743,7 @@ class PythonBackend:
                                     "text": self._format_import_from(node),
                                 })
                                 matched = True
-                            elif any(alias.name == symbol_name for alias in node.names):
+                            elif any(alias.name in {symbol_name, "*"} for alias in node.names):
                                 hits.append({
                                     "line": node.lineno,
                                     "text": self._format_import_from(node),
@@ -1000,7 +833,7 @@ class PythonBackend:
             )
 
         lazy_hits: list[dict[str, Any]] = []
-        for py_file in self._iter_project_python_files(root):
+        for py_file in self._project_python_files_for_scan(root):
             if self._same_file(py_file, source_path):
                 continue
             for hit in self._find_lazy_imports_of(
@@ -1029,271 +862,6 @@ class PythonBackend:
                 f"Move these lazy imports to module top (resolving the circular "
                 f"dependencies they were working around), then retry."
             )
-
-    def _external_submodule_exists(self, module_name: str, submodule_name: str) -> bool:
-        """Check whether an external package exposes a submodule."""
-        parent_spec = self._module_spec(module_name)
-        search_locations = (
-            getattr(parent_spec, "submodule_search_locations", None)
-            if parent_spec is not None
-            else None
-        )
-        if not search_locations:
-            return False
-        try:
-            return (
-                importlib.machinery.PathFinder.find_spec(
-                    submodule_name, list(search_locations),
-                )
-                is not None
-            )
-        except (ImportError, ModuleNotFoundError, ValueError):
-            return False
-
-    def _collect_external_bound_names(
-        self,
-        module_name: str,
-        external_exports_cache: dict[str, set[str] | None],
-    ) -> set[str] | None:
-        """Collect statically visible names for source-based external modules."""
-        if module_name in external_exports_cache:
-            return external_exports_cache[module_name]
-
-        spec = self._module_spec(module_name)
-        if spec is None:
-            external_exports_cache[module_name] = None
-            return None
-
-        origin = getattr(spec, "origin", None)
-        if origin in {None, "built-in", "frozen"}:
-            external_exports_cache[module_name] = None
-            return None
-
-        origin_path = Path(origin)
-        if origin_path.suffix not in {".py", ".pyi"} or not origin_path.exists():
-            external_exports_cache[module_name] = None
-            return None
-
-        try:
-            tree = ast.parse(origin_path.read_text())
-        except SyntaxError:
-            external_exports_cache[module_name] = None
-            return None
-
-        names: set[str] = set()
-        for node in tree.body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                names.add(node.name)
-                continue
-
-            if isinstance(node, ast.Assign):
-                for target in node.targets:
-                    if isinstance(target, ast.Name):
-                        names.add(target.id)
-                continue
-
-            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-                names.add(node.target.id)
-                continue
-
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    names.add(alias.asname or alias.name.split(".")[0])
-                continue
-
-            if isinstance(node, ast.ImportFrom):
-                if any(alias.name == "*" for alias in node.names):
-                    external_exports_cache[module_name] = None
-                    return None
-                for alias in node.names:
-                    if alias.name != "*":
-                        names.add(alias.asname or alias.name)
-
-        external_exports_cache[module_name] = names
-        return names
-
-    def _collect_bound_names(
-        self,
-        module_path: Path,
-        root: Path,
-        exports_cache: dict[Path, set[str] | None],
-    ) -> set[str] | None:
-        """Collect names bound at module top level without executing code."""
-        if module_path in exports_cache:
-            return exports_cache[module_path]
-
-        names: set[str] = set()
-        if module_path.is_dir():
-            exports_cache[module_path] = None
-            return None
-
-        try:
-            tree = ast.parse(module_path.read_text())
-        except SyntaxError:
-            exports_cache[module_path] = None
-            return None
-
-        for node in tree.body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                names.add(node.name)
-                continue
-
-            if isinstance(node, ast.Assign):
-                for target in node.targets:
-                    if isinstance(target, ast.Name):
-                        names.add(target.id)
-                continue
-
-            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-                names.add(node.target.id)
-                continue
-
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    module_parts = alias.name.split(".")
-                    if self._find_local_module(root, module_parts) is not None:
-                        names.add(alias.asname or alias.name.split(".")[0])
-                        continue
-                    if self._module_exists_externally(alias.name):
-                        names.add(alias.asname or alias.name.split(".")[0])
-                continue
-
-            if isinstance(node, ast.ImportFrom):
-                if any(alias.name == "*" for alias in node.names):
-                    exports_cache[module_path] = None
-                    return None
-                module_parts = self._resolve_import_parts(module_path, root, node.module, node.level)
-                if module_parts is None:
-                    continue
-
-                local_module = self._find_local_module(root, module_parts)
-                if local_module is None:
-                    external_name = ".".join(module_parts)
-                    if node.level or not external_name or not self._module_exists_externally(external_name):
-                        continue
-
-                for alias in node.names:
-                    if alias.name != "*":
-                        names.add(alias.asname or alias.name)
-
-        exports_cache[module_path] = names
-        return names
-
-    def _format_import_target(self, module: str | None, level: int) -> str:
-        """Render an import target for error messages."""
-        prefix = "." * level
-        if module:
-            return f"{prefix}{module}"
-        return prefix or "<module>"
-
-    def _validate_import_node(
-        self,
-        node: ast.Import,
-        py_file: Path,
-        root: Path,
-    ) -> list[dict[str, Any]]:
-        """Validate plain import statements."""
-        errors = []
-        for alias in node.names:
-            module_parts = alias.name.split(".")
-            if self._find_local_module(root, module_parts) is not None:
-                continue
-            if self._module_exists_externally(alias.name):
-                continue
-
-            errors.append({
-                "file": str(py_file.relative_to(root)),
-                "line": node.lineno,
-                "import": alias.name,
-                "type": "unresolved_import",
-            })
-
-        return errors
-
-    def _validate_import_from_node(
-        self,
-        node: ast.ImportFrom,
-        py_file: Path,
-        root: Path,
-        exports_cache: dict[Path, set[str] | None],
-        external_exports_cache: dict[str, set[str] | None],
-    ) -> list[dict[str, Any]]:
-        """Validate from-import statements without importing user code."""
-        errors = []
-        import_target = self._format_import_target(node.module, node.level)
-        module_parts = self._resolve_import_parts(py_file, root, node.module, node.level)
-
-        if module_parts is None:
-            return [{
-                "file": str(py_file.relative_to(root)),
-                "line": node.lineno,
-                "import": import_target,
-                "type": "unresolved_import",
-            }]
-
-        local_module = self._find_local_module(root, module_parts)
-        external_name = ".".join(module_parts)
-        if local_module is None:
-            if node.level:
-                return [{
-                    "file": str(py_file.relative_to(root)),
-                    "line": node.lineno,
-                    "import": import_target,
-                    "type": "unresolved_import",
-                }]
-
-            if not external_name or not self._module_exists_externally(external_name):
-                return [{
-                    "file": str(py_file.relative_to(root)),
-                    "line": node.lineno,
-                    "import": import_target,
-                    "type": "unresolved_import",
-                }]
-
-        if any(alias.name == "*" for alias in node.names):
-            return errors
-
-        if local_module is not None:
-            available_names = self._collect_bound_names(local_module, root, exports_cache)
-            for alias in node.names:
-                imported_name = alias.name
-                if available_names is not None and imported_name in available_names:
-                    continue
-                if self._find_local_module(root, module_parts + [imported_name]) is not None:
-                    continue
-                if available_names is None:
-                    continue
-
-                errors.append({
-                    "file": str(py_file.relative_to(root)),
-                    "line": node.lineno,
-                    "import": import_target,
-                    "name": imported_name,
-                    "type": "unresolved_import_name",
-                })
-            return errors
-
-        available_names = self._collect_external_bound_names(external_name, external_exports_cache)
-        for alias in node.names:
-            imported_name = alias.name
-            if available_names is None:
-                if self._external_submodule_exists(external_name, imported_name):
-                    continue
-                continue
-            if imported_name in available_names:
-                continue
-            if self._external_submodule_exists(external_name, imported_name):
-                continue
-
-            errors.append({
-                "file": str(py_file.relative_to(root)),
-                "line": node.lineno,
-                "import": import_target,
-                "name": imported_name,
-                "type": "unresolved_import_name",
-            })
-
-        return errors
 
     def move_module(
         self,
@@ -1487,27 +1055,11 @@ class PythonBackend:
         project_root: str,
         dry_run: bool,
     ) -> dict[str, Any]:
-        """Organize imports in a Python module using Rope."""
+        """Organize imports in a Python module using ruff."""
         root = self._prepare_project_root(project_root)
+        self._validate_python_file_extension(file)
         file_path = self._validate_source_path(file, str(root))
-        project = self._get_project(str(root))
-        try:
-            resource = self._resource_for_existing_path(project, file_path)
-            organizer = ImportOrganizer(project)
-            changes = organizer.organize_imports(resource)
-            result = {
-                "success": True,
-                "dry_run": dry_run,
-                "file": file,
-                "affected_files": self._merge_paths(self._collect_changed_python_files(changes), [file]),
-            }
-            if dry_run:
-                result["preview"] = changes.get_description()
-                return result
-            self._do(project, root, changes, _AppliedChanges())
-            return result
-        finally:
-            project.close()
+        return organize_imports_with_ruff(file, file_path, root, dry_run)
 
     def extract_variable(
         self,
@@ -1524,6 +1076,7 @@ class PythonBackend:
         """Extract a selected expression into a variable using Rope."""
         validate_identifier(new_name, "python")
         root = self._prepare_project_root(project_root)
+        self._validate_python_file_extension(file)
         file_path = self._validate_source_path(file, str(root))
         project = self._get_project(str(root))
         try:
@@ -1568,6 +1121,7 @@ class PythonBackend:
         """Extract selected statements into a function using Rope."""
         validate_identifier(new_name, "python")
         root = self._prepare_project_root(project_root)
+        self._validate_python_file_extension(file)
         file_path = self._validate_source_path(file, str(root))
         project = self._get_project(str(root))
         try:
@@ -1611,13 +1165,15 @@ class PythonBackend:
         Rope substitutes the right-hand side of a variable verbatim into each use
         site without considering operator precedence — e.g. ``s = 2 + 3; s * s``
         becomes ``2 + 3 * 2 + 3`` rather than ``(2 + 3) * (2 + 3)``. Before
-        delegating to Rope we wrap the RHS in parentheses when it is not already
-        an atom (Name / Constant / Attribute / Subscript / Call / parenthesized).
+        delegating to Rope we wrap the RHS in parentheses via LibCST when it is
+        not already an atom or parenthesized expression (resolved from either
+        the definition site or a use site).
         """
         line, column = validate_position_selector(line, column)
         if line is None or column is None:
             raise ValueError("inline_symbol requires line and column")
         root = self._prepare_project_root(project_root)
+        self._validate_python_file_extension(file)
         file_path = self._validate_source_path(file, str(root))
         project = self._get_project(str(root))
         resource = None
@@ -1629,7 +1185,7 @@ class PythonBackend:
             resource = self._resource_for_existing_path(project, file_path)
             original_source = resource.read()
 
-            modified_source, did_wrap = self._wrap_inline_rhs_if_unsafe(
+            modified_source, did_wrap, adj_line, adj_col = wrap_inline_rhs_if_unsafe(
                 original_source, line, column,
             )
             if did_wrap and dry_run:
@@ -1644,7 +1200,7 @@ class PythonBackend:
             else:
                 source = original_source
 
-            offset = self._position_to_offset(source, line, column)
+            offset = self._position_to_offset(source, adj_line, adj_col)
             inliner = create_inline(project, resource, offset)
             changes = inliner.get_changes()
             result = {
@@ -1666,110 +1222,10 @@ class PythonBackend:
                 resource.write(original_source)
             project.close()
 
-    def _wrap_inline_rhs_if_unsafe(
-        self, source: str, line: int, column: int,
-    ) -> tuple[str, bool]:
-        """Return (possibly-wrapped source, did_wrap).
-
-        When the symbol at (line, column) is a variable whose RHS is a composite
-        expression (binary op, comparison, conditional, lambda, unary op,
-        unparenthesized tuple, etc.), wrap the RHS in parentheses so Rope's
-        textual inline preserves the original evaluation order. RHS expressions
-        that are already atoms do not need wrapping.
-        """
-        try:
-            tree = ast.parse(source)
-        except SyntaxError:
-            return source, False
-
-        try:
-            target_offset = self._position_to_offset(source, line, column)
-        except ValueError:
-            return source, False
-
-        assign_node = self._find_variable_assignment(tree, source, target_offset)
-        if assign_node is None:
-            return source, False
-
-        rhs = assign_node.value
-        if rhs is None:
-            return source, False
-
-        if isinstance(rhs, (ast.Name, ast.Constant, ast.Attribute, ast.Subscript, ast.Call)):
-            return source, False
-
-        rhs_start = self._position_to_offset(source, rhs.lineno, rhs.col_offset + 1)
-        rhs_end = self._position_to_offset(source, rhs.end_lineno, rhs.end_col_offset + 1)
-        rhs_text = source[rhs_start:rhs_end]
-
-        if rhs_text.startswith("(") and rhs_text.endswith(")"):
-            return source, False
-
-        wrapped = source[:rhs_start] + "(" + rhs_text + ")" + source[rhs_end:]
-        return wrapped, True
-
-    def _find_variable_assignment(
-        self, tree: ast.AST, source: str, target_offset: int,
-    ) -> ast.Assign | ast.AnnAssign | None:
-        """Locate the Assign/AnnAssign whose target name contains target_offset."""
-        for node in ast.walk(tree):
-            if not isinstance(node, (ast.Assign, ast.AnnAssign)):
-                continue
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            for t in targets:
-                if not isinstance(t, ast.Name):
-                    continue
-                try:
-                    t_start = self._position_to_offset(source, t.lineno, t.col_offset + 1)
-                    t_end = self._position_to_offset(source, t.end_lineno, t.end_col_offset + 1)
-                except ValueError:
-                    continue
-                if t_start <= target_offset < t_end:
-                    return node
-        return None
-
     def validate_imports(self, project_root: str) -> list[dict[str, Any]]:
-        """Check for broken imports in Python files."""
-        errors = []
+        """Check for broken imports in Python files using ty."""
         try:
             root = self._prepare_project_root(project_root)
         except ValueError as exc:
             return [{"error": str(exc), "type": "invalid_root"}]
-        exports_cache: dict[Path, set[str] | None] = {}
-        external_exports_cache: dict[str, set[str] | None] = {}
-
-        for py_file in self._project_python_files_for_scan(root):
-            try:
-                with tokenize.open(py_file) as handle:
-                    source = handle.read()
-                tree = ast.parse(source)
-
-                for node in ast.walk(tree):
-                    if isinstance(node, ast.Import):
-                        errors.extend(self._validate_import_node(node, py_file, root))
-                    elif isinstance(node, ast.ImportFrom):
-                        errors.extend(
-                            self._validate_import_from_node(
-                                node,
-                                py_file,
-                                root,
-                                exports_cache,
-                                external_exports_cache,
-                            )
-                        )
-            except SyntaxError as exc:
-                errors.append({
-                    "file": str(py_file.relative_to(root)),
-                    "line": exc.lineno,
-                    "error": str(exc),
-                    "type": "syntax_error",
-                })
-            except Exception as exc:
-                errors.append({
-                    "file": str(py_file.relative_to(root)),
-                    "line": 0,
-                    "error": f"could not analyze this file: {exc}",
-                    "type": "unreadable",
-                })
-
-        return errors
+        return validate_imports_with_ty(root)

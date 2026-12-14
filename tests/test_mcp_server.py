@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "server"))
 
 def _error_payload(result):
     """Decode the structured error payload from a failed tool call."""
-    assert result.isError
+    assert result.is_error
     assert len(result.content) == 1
     return json.loads(result.content[0].text)
 
@@ -44,12 +44,12 @@ class TestToolListing:
         tools = await list_tools()
 
         for tool in tools:
-            assert tool.inputSchema is not None
-            assert tool.inputSchema.get("type") == "object"
-            assert "properties" in tool.inputSchema
-            if "project_root" in tool.inputSchema["properties"]:
-                assert "project_root" in tool.inputSchema.get("required", [])
-            assert "expected_git_root" not in tool.inputSchema["properties"]
+            assert tool.input_schema is not None
+            assert tool.input_schema.get("type") == "object"
+            assert "properties" in tool.input_schema
+            if "project_root" in tool.input_schema["properties"]:
+                assert "project_root" in tool.input_schema.get("required", [])
+            assert "expected_git_root" not in tool.input_schema["properties"]
 
     @pytest.mark.asyncio
     async def test_move_module_schema(self):
@@ -59,7 +59,7 @@ class TestToolListing:
         tools = await list_tools()
         move_module = next(t for t in tools if t.name == "move_module")
 
-        props = move_module.inputSchema["properties"]
+        props = move_module.input_schema["properties"]
         assert "source" in props
         assert "target" in props
         assert "project_root" in props
@@ -68,7 +68,7 @@ class TestToolListing:
         assert "dry_run" not in props
         assert "overwrite" in props
 
-        required = move_module.inputSchema["required"]
+        required = move_module.input_schema["required"]
         assert "source" in required
         assert "target" in required
         assert "project_root" in required
@@ -81,7 +81,7 @@ class TestToolListing:
         tools = await list_tools()
         rename_symbol = next(t for t in tools if t.name == "rename_symbol")
 
-        props = rename_symbol.inputSchema["properties"]
+        props = rename_symbol.input_schema["properties"]
         assert "line" in props
         assert "column" in props
 

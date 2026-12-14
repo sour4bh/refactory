@@ -47,7 +47,7 @@ async def open_mcp_session():
 async def call_json(session: ClientSession, name: str, arguments: dict[str, object]) -> dict[str, object]:
     """Call a tool and decode the single JSON text payload."""
     result = await session.call_tool(name, arguments)
-    assert not result.isError
+    assert not result.is_error
     assert len(result.content) == 1
     payload = result.content[0]
     assert payload.type == "text"
@@ -57,7 +57,7 @@ async def call_json(session: ClientSession, name: str, arguments: dict[str, obje
 async def call_error(session: ClientSession, name: str, arguments: dict[str, object]) -> dict[str, object]:
     """Call a tool that must fail and decode its structured error payload."""
     result = await session.call_tool(name, arguments)
-    assert result.isError
+    assert result.is_error
     assert len(result.content) == 1
     payload = result.content[0]
     assert payload.type == "text"
@@ -99,11 +99,11 @@ class TestMcpE2E:
             "extract_function",
             "inline_symbol",
         }
-        assert "overwrite" in tools["move_module"].inputSchema["properties"]
-        assert "apply" in tools["move_module"].inputSchema["properties"]
-        assert "dry_run" not in tools["move_module"].inputSchema["properties"]
-        assert "line" in tools["rename_symbol"].inputSchema["properties"]
-        assert "column" in tools["rename_symbol"].inputSchema["properties"]
+        assert "overwrite" in tools["move_module"].input_schema["properties"]
+        assert "apply" in tools["move_module"].input_schema["properties"]
+        assert "dry_run" not in tools["move_module"].input_schema["properties"]
+        assert "line" in tools["rename_symbol"].input_schema["properties"]
+        assert "column" in tools["rename_symbol"].input_schema["properties"]
 
     async def test_python_move_module_preview_over_stdio(self, temp_python_project):
         """Default preview module moves should round-trip without mutating files."""

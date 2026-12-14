@@ -6,6 +6,7 @@ const { DependencyEdits, dependencyFields, declared, packageName, installedAt } 
 const path = require("path");
 const { outputRoot, conditionTargets, conditionsFor, possibleEntry, allTargets, literalMode } = require("./package-exports");
 const { Project, ts } = require("ts-morph");
+const YAML = require("yaml");
 
 const CODE_SUFFIX = /\.(tsx?|jsx?|[mc][tj]s)$/;
 const TS_EXTENSIONS = [".ts", ".tsx", ".d.ts", ".js", ".jsx"];
@@ -46,20 +47,22 @@ function workspacePatterns(manifest) {
 function pnpmPatterns(dir) {
   const filename = path.join(dir, "pnpm-workspace.yaml");
   if (!isFile(filename)) return null;
-  const lines = fs.readFileSync(filename, "utf8").split(/\r?\n/);
-  const start = lines.findIndex((line) => /^packages:\s*(?:#.*)?$/.test(line));
-  if (start < 0) {
-    if (lines.some((line) => /^packages\s*:/.test(line)))
-      throw new Error(`Unsupported workspace list in ${filename}. Put each package pattern on its own list line and retry.`);
-    return null;
+  let parsed;
+  try {
+    parsed = YAML.parse(fs.readFileSync(filename, "utf8"));
+  } catch (error) {
+    throw new Error(`Invalid ${filename}: ${error.message}. Fix the workspace YAML and retry.`);
   }
-  const packages = [];
-  for (const line of lines.slice(start + 1)) {
-    if (!line.trim() || /^\s*#/.test(line)) continue;
-    if (/^[^\s-]/.test(line)) break;
-    const match = /^\s*-\s+(?:"([^"]+)"|'([^']+)'|([^#\s]+))\s*(?:#.*)?$/.exec(line);
-    if (!match) throw new Error(`Unsupported workspace list in ${filename}. Put each package pattern on its own list line and retry.`);
-    packages.push(match[1] || match[2] || match[3]);
+  if (parsed == null) return null;
+  if (typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`Invalid ${filename}: expected a YAML mapping. Fix the workspace YAML and retry.`);
+  }
+  if (!("packages" in parsed)) return null;
+  const packages = parsed.packages;
+  if (!Array.isArray(packages) || packages.some((entry) => typeof entry !== "string")) {
+    throw new Error(
+      `Unsupported workspace list in ${filename}. Put package directory patterns under 'packages' and retry.`,
+    );
   }
   return workspacePatterns({ data: { workspaces: packages }, filename });
 }

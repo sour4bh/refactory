@@ -90,14 +90,16 @@ function getExports(checker, file) {
 }
 
 function requireBindingName(name) {
+  if (typeof name !== "string" || !ts.isIdentifierText(name, ts.ScriptTarget.Latest)) {
+    throw new Error("Invalid TypeScript identifier: " + name);
+  }
   const token = ts.stringToToken(name);
   if (
-    typeof name !== "string" ||
-    !/^[$A-Z_a-z][$\w]*$/.test(name) ||
     (token >= ts.SyntaxKind.FirstReservedWord && token <= ts.SyntaxKind.LastFutureReservedWord) ||
     ["await", "arguments", "eval"].includes(name)
-  )
+  ) {
     throw new Error("Invalid TypeScript identifier: " + name);
+  }
 }
 
 module.exports = {

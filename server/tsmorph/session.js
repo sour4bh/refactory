@@ -10,7 +10,7 @@ const { resolveSourceURL, sourceURLSpecifier } = require("./assets");
 const { diagnostics } = require("./validation");
 
 const IMPORT_ERRORS = new Set([
-  1192, 1259, 1361, 1362, 2304, 2305, 2306, 2307, 2308, 2613, 2693, 2724, 2749, 2882,
+  1192, 1259, 1361, 1362, 2300, 2304, 2305, 2306, 2307, 2308, 2613, 2614, 2693, 2724, 2749, 2834, 2835, 2882,
 ]);
 const BOM = Buffer.from([0xef, 0xbb, 0xbf]);
 

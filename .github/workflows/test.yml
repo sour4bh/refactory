@@ -24,8 +24,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
-      - run: pip install "mcp<2" rope pytest pytest-asyncio ruff==0.15.20
-      - run: npm install
+      - run: pip install -r server/requirements.txt pytest pytest-asyncio
+      - run: npm install --no-package-lock
         working-directory: server/tsmorph
       - run: ruff check server tests
       - run: ./scripts/test.sh
